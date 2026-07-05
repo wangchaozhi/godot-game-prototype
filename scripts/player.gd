@@ -18,6 +18,10 @@ const ATTACK_ARC_COS := 0.15
 const ATTACK_COOLDOWN := 0.58
 const ATTACK_HIT_DELAY := 0.12
 const ATTACK_ANIMATION_TIME := 0.42
+const LOCK_RANGE := 6.0
+const LOCK_HIT_RANGE := 3.45
+const LOCK_SCORE_ARC_COS := -0.2
+const LOCK_TIME := 0.62
 
 var health := MAX_HEALTH
 var _gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
@@ -30,8 +34,10 @@ var _attack_cooldown_timer := 0.0
 var _attack_hit_timer := 0.0
 var _attack_animation_time := 0.0
 var _attack_has_hit := false
+var _lock_timer := 0.0
 var _invulnerable_timer := 0.0
 var _dead := false
+var _locked_enemy: Node3D
 var _was_swimming := false
 var _audio_enabled := true
 var _visual_base_position := Vector3.ZERO
@@ -116,6 +122,7 @@ func _unhandled_input(event: InputEvent) -> void:
 
 func _physics_process(delta: float) -> void:
 	_attack_cooldown_timer = maxf(_attack_cooldown_timer - delta, 0.0)
+	_lock_timer = maxf(_lock_timer - delta, 0.0)
 	_invulnerable_timer = maxf(_invulnerable_timer - delta, 0.0)
 	_update_attack_hit(delta)
 
@@ -216,7 +223,10 @@ func _update_visuals(delta: float, move: Vector2, wish: Vector3, horizontal_spee
 	var bounce := sin(_visual_phase) * (0.08 if not swimming else 0.04) * _move_blend
 	_visual.position = _visual_base_position + Vector3(0.0, bounce, 0.0)
 
-	if wish.length_squared() > 0.001:
+	var locked_target := _get_valid_locked_enemy()
+	if locked_target != null and _attack_animation_time > 0.0:
+		_face_target(locked_target.global_position, 18.0 * delta)
+	elif wish.length_squared() > 0.001:
 		_visual.rotation.y = lerp_angle(_visual.rotation.y, atan2(-wish.x, -wish.z), 12.0 * delta)
 	_visual.rotation.z = lerp_angle(_visual.rotation.z, -move.x * 0.05 * _move_blend, 7.0 * delta)
 
@@ -282,6 +292,11 @@ func _start_attack() -> void:
 	if _attack_cooldown_timer > 0.0 or _dead:
 		return
 
+	_locked_enemy = _find_attack_target()
+	if _locked_enemy != null:
+		_lock_timer = LOCK_TIME
+		_face_target(_locked_enemy.global_position, 1.0)
+
 	_attack_cooldown_timer = ATTACK_COOLDOWN
 	_attack_hit_timer = ATTACK_HIT_DELAY
 	_attack_animation_time = ATTACK_ANIMATION_TIME
@@ -293,8 +308,17 @@ func _start_attack() -> void:
 func _deal_attack_damage() -> void:
 	var forward := _get_facing_direction()
 	var hit_count := 0
+	var locked_target := _get_valid_locked_enemy()
+	if locked_target != null:
+		var locked_distance := _flat_distance_to(locked_target.global_position)
+		if locked_distance <= LOCK_HIT_RANGE and locked_target.has_method("take_damage"):
+			locked_target.call("take_damage", ATTACK_DAMAGE, global_position)
+			hit_count += 1
+
 	for node in get_tree().get_nodes_in_group("enemy"):
 		if not (node is Node3D):
+			continue
+		if node == locked_target:
 			continue
 		if node.has_method("is_alive") and not node.is_alive():
 			continue
@@ -311,7 +335,7 @@ func _deal_attack_damage() -> void:
 			continue
 
 		if node.has_method("take_damage"):
-			node.take_damage(ATTACK_DAMAGE, global_position)
+			node.call("take_damage", ATTACK_DAMAGE, global_position)
 			hit_count += 1
 
 	if hit_count > 0:
@@ -405,6 +429,65 @@ func _get_facing_direction() -> Vector3:
 		forward = -global_transform.basis.z
 		forward.y = 0.0
 	return forward.normalized()
+
+
+func _find_attack_target() -> Node3D:
+	var best_enemy: Node3D
+	var best_score := INF
+	var forward := _get_facing_direction()
+
+	for node in get_tree().get_nodes_in_group("enemy"):
+		if not (node is Node3D):
+			continue
+		if node.has_method("is_alive") and not bool(node.call("is_alive")):
+			continue
+
+		var enemy := node as Node3D
+		var to_enemy := enemy.global_position - global_position
+		to_enemy.y = 0.0
+		var distance := to_enemy.length()
+		if distance <= 0.05 or distance > LOCK_RANGE:
+			continue
+
+		var direction := to_enemy.normalized()
+		var facing_score := direction.dot(forward)
+		if facing_score < LOCK_SCORE_ARC_COS:
+			continue
+
+		var score := distance - facing_score * 1.8
+		if score < best_score:
+			best_score = score
+			best_enemy = enemy
+
+	return best_enemy
+
+
+func _get_valid_locked_enemy() -> Node3D:
+	if _lock_timer <= 0.0 or _locked_enemy == null or not is_instance_valid(_locked_enemy):
+		_locked_enemy = null
+		return null
+	if _locked_enemy.has_method("is_alive") and not bool(_locked_enemy.call("is_alive")):
+		_locked_enemy = null
+		return null
+	if _flat_distance_to(_locked_enemy.global_position) > LOCK_RANGE + 1.0:
+		_locked_enemy = null
+		return null
+	return _locked_enemy
+
+
+func _face_target(target_position: Vector3, weight: float) -> void:
+	var to_target := target_position - global_position
+	to_target.y = 0.0
+	if to_target.length_squared() <= 0.001:
+		return
+	var target_yaw := atan2(-to_target.x, -to_target.z)
+	_visual.rotation.y = lerp_angle(_visual.rotation.y, target_yaw, clampf(weight, 0.0, 1.0))
+
+
+func _flat_distance_to(target_position: Vector3) -> float:
+	var offset := target_position - global_position
+	offset.y = 0.0
+	return offset.length()
 
 
 func _ensure_gameplay_input() -> void:

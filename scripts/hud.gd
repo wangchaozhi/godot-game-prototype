@@ -6,12 +6,17 @@ var _player: Node3D
 var _world
 var _health_back: ColorRect
 var _health_fill: ColorRect
+var _death_overlay: ColorRect
+var _death_panel: PanelContainer
+var _death_stats: Label
+var _death_visible := false
 
 
 func _ready() -> void:
 	_world = get_parent()
 	_player = get_tree().get_first_node_in_group("player")
 	_build_health_bar()
+	_build_death_menu()
 
 
 func _process(_delta: float) -> void:
@@ -38,6 +43,7 @@ func _process(_delta: float) -> void:
 		enemies = int(_world.call("get_alive_enemy_count"))
 	var minutes := int(elapsed / 60.0)
 	var seconds := int(fmod(elapsed, 60.0))
+	var game_over: bool = _world.has_method("is_game_over") and bool(_world.call("is_game_over"))
 
 	if _health_fill != null:
 		_health_fill.size.x = 260.0 * health_ratio
@@ -54,10 +60,12 @@ func _process(_delta: float) -> void:
 		int(fmod(hours, 1.0) * 60.0),
 	]
 
-	if _world.has_method("is_game_over") and _world.is_game_over():
-		_info.text += "\nDEFEATED - Press R to restart"
+	if game_over:
+		_info.text += "\nDEFEATED - Use the menu or press R to restart"
 	else:
 		_info.text += "\nPosition (%.0f, %.0f, %.0f)" % [p.x, p.y, p.z]
+
+	_update_death_menu(game_over, kills, score, minutes, seconds)
 
 
 func _build_health_bar() -> void:
@@ -74,3 +82,81 @@ func _build_health_bar() -> void:
 	_health_fill.size = Vector2(260.0, 10.0)
 	_health_fill.color = Color(0.22, 0.82, 0.28, 0.95)
 	add_child(_health_fill)
+
+
+func _build_death_menu() -> void:
+	_death_overlay = ColorRect.new()
+	_death_overlay.name = "DeathOverlay"
+	_death_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_death_overlay.color = Color(0.0, 0.0, 0.0, 0.58)
+	_death_overlay.visible = false
+	add_child(_death_overlay)
+
+	_death_panel = PanelContainer.new()
+	_death_panel.name = "DeathMenu"
+	_death_panel.set_anchors_preset(Control.PRESET_CENTER)
+	_death_panel.offset_left = -190.0
+	_death_panel.offset_top = -116.0
+	_death_panel.offset_right = 190.0
+	_death_panel.offset_bottom = 116.0
+	_death_panel.visible = false
+	add_child(_death_panel)
+
+	var margin := MarginContainer.new()
+	margin.add_theme_constant_override("margin_left", 24)
+	margin.add_theme_constant_override("margin_top", 20)
+	margin.add_theme_constant_override("margin_right", 24)
+	margin.add_theme_constant_override("margin_bottom", 20)
+	_death_panel.add_child(margin)
+
+	var box := VBoxContainer.new()
+	box.alignment = BoxContainer.ALIGNMENT_CENTER
+	box.add_theme_constant_override("separation", 12)
+	margin.add_child(box)
+
+	var title := Label.new()
+	title.text = "DEFEATED"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 30)
+	box.add_child(title)
+
+	_death_stats = Label.new()
+	_death_stats.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_death_stats.add_theme_font_size_override("font_size", 16)
+	box.add_child(_death_stats)
+
+	var restart := Button.new()
+	restart.text = "Restart (R)"
+	restart.custom_minimum_size = Vector2(220.0, 36.0)
+	restart.pressed.connect(_restart_game)
+	box.add_child(restart)
+
+	var quit := Button.new()
+	quit.text = "Quit"
+	quit.custom_minimum_size = Vector2(220.0, 36.0)
+	quit.pressed.connect(_quit_game)
+	box.add_child(quit)
+
+
+func _update_death_menu(game_over: bool, kills: int, score: int, minutes: int, seconds: int) -> void:
+	if _death_overlay == null or _death_panel == null:
+		return
+	if _death_visible == game_over:
+		if game_over and _death_stats != null:
+			_death_stats.text = "Score %d  |  Kills %d  |  Survived %02d:%02d" % [score, kills, minutes, seconds]
+		return
+
+	_death_visible = game_over
+	_death_overlay.visible = game_over
+	_death_panel.visible = game_over
+	if game_over:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		_death_stats.text = "Score %d  |  Kills %d  |  Survived %02d:%02d" % [score, kills, minutes, seconds]
+
+
+func _restart_game() -> void:
+	get_tree().reload_current_scene()
+
+
+func _quit_game() -> void:
+	get_tree().quit()
