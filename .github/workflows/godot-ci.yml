@@ -8,31 +8,41 @@ on:
 permissions:
   contents: write
 
+env:
+  GODOT_VERSION: "4.7"
+  GODOT_STATUS: stable
+  GODOT_VERSION_DIR: "4.7.stable"
+  GODOT_DOWNLOAD_BASE: https://github.com/godotengine/godot-builds/releases/download/4.7-stable
+
 jobs:
   validate:
     name: Validate project
     runs-on: ubuntu-latest
-    container:
-      image: barichello/godot-ci:4.7-stable
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Godot
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-delay 2 "${GODOT_DOWNLOAD_BASE}/Godot_v${GODOT_VERSION}-${GODOT_STATUS}_linux.x86_64.zip" -o godot.zip
+          unzip -q godot.zip -d godot-bin
+          mv godot-bin/Godot_v${GODOT_VERSION}-${GODOT_STATUS}_linux.x86_64 godot
+          chmod +x godot
+
       - name: Show Godot version
-        run: godot --version
+        run: ./godot --version
 
       - name: Import and load project
         run: |
-          godot --headless --path . --import --quit-after 2
-          godot --headless --path . --quit-after 5
+          ./godot --headless --path . --import --quit-after 2
+          ./godot --headless --path . --quit-after 5
 
   export:
     name: Export ${{ matrix.name }}
     runs-on: ubuntu-latest
     needs: validate
     continue-on-error: true
-    container:
-      image: barichello/godot-ci:4.7-stable
     strategy:
       fail-fast: false
       matrix:
@@ -56,11 +66,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Godot and export templates
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-delay 2 "${GODOT_DOWNLOAD_BASE}/Godot_v${GODOT_VERSION}-${GODOT_STATUS}_linux.x86_64.zip" -o godot.zip
+          unzip -q godot.zip -d godot-bin
+          mv godot-bin/Godot_v${GODOT_VERSION}-${GODOT_STATUS}_linux.x86_64 godot
+          chmod +x godot
+
+          curl --fail --location --retry 3 --retry-delay 2 "${GODOT_DOWNLOAD_BASE}/Godot_v${GODOT_VERSION}-${GODOT_STATUS}_export_templates.tpz" -o export_templates.tpz
+          mkdir -p "${HOME}/.local/share/godot/export_templates/${GODOT_VERSION_DIR}"
+          mkdir -p /tmp/godot-export-templates
+          unzip -q export_templates.tpz -d /tmp/godot-export-templates
+          if [ -d /tmp/godot-export-templates/templates ]; then
+            cp -r /tmp/godot-export-templates/templates/. "${HOME}/.local/share/godot/export_templates/${GODOT_VERSION_DIR}/"
+          else
+            cp -r /tmp/godot-export-templates/. "${HOME}/.local/share/godot/export_templates/${GODOT_VERSION_DIR}/"
+          fi
+
       - name: Show Godot version
-        run: godot --version
+        run: ./godot --version
 
       - name: Import resources
-        run: godot --headless --path . --import --quit-after 2
+        run: ./godot --headless --path . --import --quit-after 2
 
       - name: Export ${{ matrix.name }}
         run: |
@@ -75,13 +103,13 @@ jobs:
             echo "Preset: ${{ matrix.preset }}"
             echo "Export path: ${{ matrix.export_path }}"
             echo "Godot version:"
-            godot --version
+            ./godot --version
             echo
             echo "Importing resources..."
-            godot --headless --path . --import --quit-after 2
+            ./godot --headless --path . --import --quit-after 2
             echo
             echo "Exporting ${{ matrix.name }}..."
-            godot --headless --path . --export-release "${{ matrix.preset }}" "${{ matrix.export_path }}"
+            ./godot --headless --path . --export-release "${{ matrix.preset }}" "${{ matrix.export_path }}"
             if [ "${{ matrix.name }}" = "Linux" ]; then
               chmod +x "${{ matrix.export_path }}"
             fi
