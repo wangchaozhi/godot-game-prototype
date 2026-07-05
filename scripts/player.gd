@@ -1,5 +1,8 @@
 extends CharacterBody3D
 
+signal health_changed(current: float, maximum: float)
+signal died
+
 const SfxLibrary := preload("res://scripts/sfx.gd")
 
 const WALK_SPEED := 6.0
@@ -8,14 +11,29 @@ const JUMP_VELOCITY := 5.5
 const SWIM_SPEED := 4.0
 const MOUSE_SENSITIVITY := 0.0025
 const WATER_LEVEL := 0.0
+const MAX_HEALTH := 100.0
+const ATTACK_DAMAGE := 24.0
+const ATTACK_RANGE := 2.65
+const ATTACK_ARC_COS := 0.15
+const ATTACK_COOLDOWN := 0.58
+const ATTACK_HIT_DELAY := 0.12
+const ATTACK_ANIMATION_TIME := 0.42
 
+var health := MAX_HEALTH
 var _gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
 var _visual_phase := 0.0
 var _move_blend := 0.0
 var _step_timer := 0.0
 var _air_time := 0.0
 var _land_animation_time := 0.0
+var _attack_cooldown_timer := 0.0
+var _attack_hit_timer := 0.0
+var _attack_animation_time := 0.0
+var _attack_has_hit := false
+var _invulnerable_timer := 0.0
+var _dead := false
 var _was_swimming := false
+var _audio_enabled := true
 var _visual_base_position := Vector3.ZERO
 var _pivot_base_position := Vector3.ZERO
 var _animation_player: AnimationPlayer
@@ -24,6 +42,9 @@ var _step_streams: Array = []
 var _jump_stream: AudioStreamWAV
 var _land_stream: AudioStreamWAV
 var _splash_stream: AudioStreamWAV
+var _attack_stream: AudioStreamWAV
+var _hurt_stream: AudioStreamWAV
+var _death_stream: AudioStreamWAV
 
 @onready var _pivot: Node3D = $CameraPivot
 @onready var _arm: SpringArm3D = $CameraPivot/SpringArm
@@ -34,6 +55,8 @@ var _splash_stream: AudioStreamWAV
 
 
 func _ready() -> void:
+	_audio_enabled = DisplayServer.get_name() != "headless"
+	_ensure_gameplay_input()
 	_pivot.rotation.x = -0.35
 	_visual_base_position = _visual.position
 	_pivot_base_position = _pivot.position
@@ -48,6 +71,10 @@ func _ready() -> void:
 	_jump_stream = SfxLibrary.make_tone(210.0, 360.0, 0.13, 0.26)
 	_land_stream = SfxLibrary.make_land()
 	_splash_stream = SfxLibrary.make_splash()
+	_attack_stream = SfxLibrary.make_tone(520.0, 180.0, 0.12, 0.2)
+	_hurt_stream = SfxLibrary.make_tone(180.0, 95.0, 0.18, 0.22)
+	_death_stream = SfxLibrary.make_tone(160.0, 55.0, 0.45, 0.24)
+	health_changed.emit(health, MAX_HEALTH)
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 
@@ -62,6 +89,9 @@ func _exit_tree() -> void:
 	_jump_stream = null
 	_land_stream = null
 	_splash_stream = null
+	_attack_stream = null
+	_hurt_stream = null
+	_death_stream = null
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -85,6 +115,21 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _physics_process(delta: float) -> void:
+	_attack_cooldown_timer = maxf(_attack_cooldown_timer - delta, 0.0)
+	_invulnerable_timer = maxf(_invulnerable_timer - delta, 0.0)
+	_update_attack_hit(delta)
+
+	if _dead:
+		velocity.x = move_toward(velocity.x, 0.0, WALK_SPEED * delta)
+		velocity.z = move_toward(velocity.z, 0.0, WALK_SPEED * delta)
+		velocity.y -= _gravity * delta
+		move_and_slide()
+		_update_death_visual(delta)
+		return
+
+	if Input.is_action_just_pressed("attack"):
+		_start_attack()
+
 	var move := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
 	var wish := Vector3.ZERO
 	if move != Vector2.ZERO:
@@ -184,6 +229,11 @@ func _update_character_animation(delta: float, horizontal_speed: float, sprintin
 	if _animation_player == null:
 		return
 
+	if _attack_animation_time > 0.0:
+		_attack_animation_time -= delta
+		_play_animation(["1H_Melee_Attack_Slice_Horizontal", "1H_Melee_Attack_Chop", "Unarmed_Melee_Attack_Punch_A"], 0.05, 1.25)
+		return
+
 	if jumped:
 		_land_animation_time = 0.0
 		_play_animation(["Jump_Start"], 0.08)
@@ -216,6 +266,99 @@ func _update_character_animation(delta: float, horizontal_speed: float, sprintin
 		return
 
 	_play_animation(["Idle", "Unarmed_Idle"], 0.18)
+
+
+func _update_attack_hit(delta: float) -> void:
+	if _attack_hit_timer <= 0.0:
+		return
+
+	_attack_hit_timer -= delta
+	if _attack_hit_timer <= 0.0 and not _attack_has_hit:
+		_attack_has_hit = true
+		_deal_attack_damage()
+
+
+func _start_attack() -> void:
+	if _attack_cooldown_timer > 0.0 or _dead:
+		return
+
+	_attack_cooldown_timer = ATTACK_COOLDOWN
+	_attack_hit_timer = ATTACK_HIT_DELAY
+	_attack_animation_time = ATTACK_ANIMATION_TIME
+	_attack_has_hit = false
+	_play_action(_attack_stream, 0.92, 1.1)
+	_play_animation(["1H_Melee_Attack_Slice_Horizontal", "1H_Melee_Attack_Chop", "Unarmed_Melee_Attack_Punch_A"], 0.05, 1.25)
+
+
+func _deal_attack_damage() -> void:
+	var forward := _get_facing_direction()
+	var hit_count := 0
+	for node in get_tree().get_nodes_in_group("enemy"):
+		if not (node is Node3D):
+			continue
+		if node.has_method("is_alive") and not node.is_alive():
+			continue
+
+		var enemy_pos: Vector3 = node.global_position
+		var to_enemy := enemy_pos - global_position
+		to_enemy.y = 0.0
+		var distance := to_enemy.length()
+		if distance > ATTACK_RANGE or distance <= 0.05:
+			continue
+
+		var direction := to_enemy.normalized()
+		if direction.dot(forward) < ATTACK_ARC_COS:
+			continue
+
+		if node.has_method("take_damage"):
+			node.take_damage(ATTACK_DAMAGE, global_position)
+			hit_count += 1
+
+	if hit_count > 0:
+		_play_action(SfxLibrary.make_tone(650.0, 220.0, 0.08, 0.18), 0.96, 1.08)
+
+
+func take_damage(amount: float, source_position: Vector3 = Vector3.ZERO) -> void:
+	if _dead or _invulnerable_timer > 0.0:
+		return
+
+	health = maxf(health - amount, 0.0)
+	_invulnerable_timer = 0.5
+	health_changed.emit(health, MAX_HEALTH)
+	_play_action(_hurt_stream, 0.95, 1.08)
+
+	var knock := global_position - source_position
+	knock.y = 0.0
+	if knock.length_squared() > 0.001:
+		knock = knock.normalized()
+		velocity.x += knock.x * 7.0
+		velocity.z += knock.z * 7.0
+
+	if health <= 0.0:
+		_die()
+
+
+func is_dead() -> bool:
+	return _dead
+
+
+func get_health_ratio() -> float:
+	return clampf(health / MAX_HEALTH, 0.0, 1.0)
+
+
+func _die() -> void:
+	if _dead:
+		return
+	_dead = true
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	_play_action(_death_stream, 0.92, 1.0)
+	_play_animation(["Death_A", "Death_B"], 0.08)
+	died.emit()
+
+
+func _update_death_visual(delta: float) -> void:
+	_visual.rotation.x = lerp_angle(_visual.rotation.x, -0.45, 2.0 * delta)
+	_camera.fov = lerpf(_camera.fov, 65.0, 2.0 * delta)
 
 
 func _setup_animation_loops() -> void:
@@ -255,6 +398,26 @@ func _play_animation(candidates: Array[String], blend: float = 0.12, speed: floa
 	_animation_player.play(animation_name, blend)
 
 
+func _get_facing_direction() -> Vector3:
+	var forward := -_visual.global_transform.basis.z
+	forward.y = 0.0
+	if forward.length_squared() < 0.001:
+		forward = -global_transform.basis.z
+		forward.y = 0.0
+	return forward.normalized()
+
+
+func _ensure_gameplay_input() -> void:
+	if not InputMap.has_action("attack"):
+		InputMap.add_action("attack")
+		var mouse := InputEventMouseButton.new()
+		mouse.button_index = MOUSE_BUTTON_LEFT
+		InputMap.action_add_event("attack", mouse)
+		var key := InputEventKey.new()
+		key.physical_keycode = KEY_J
+		InputMap.action_add_event("attack", key)
+
+
 func _resolve_animation(candidates: Array[String]) -> String:
 	if _animation_player == null:
 		return ""
@@ -289,6 +452,8 @@ func _find_animation_player(root: Node) -> AnimationPlayer:
 
 
 func _play_action(stream: AudioStreamWAV, min_pitch: float, max_pitch: float) -> void:
+	if not _audio_enabled:
+		return
 	_action_audio.stream = stream
 	_action_audio.pitch_scale = randf_range(min_pitch, max_pitch)
 	_action_audio.play()

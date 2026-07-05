@@ -1,9 +1,18 @@
 extends Node3D
 
 const SfxLibrary := preload("res://scripts/sfx.gd")
+const EnemyScene := preload("res://scenes/enemy.tscn")
 
 const DAY_LENGTH := 480.0
 const WATER_LEVEL := 0.0
+const INITIAL_ENEMY_COUNT := 6
+const BASE_MAX_ENEMIES := 10
+const MAX_ENEMIES := 24
+const SPAWN_RADIUS_MIN := 20.0
+const SPAWN_RADIUS_MAX := 56.0
+const ENEMY_SLIME := 0
+const ENEMY_GOBLIN := 1
+const ENEMY_WISP := 2
 const DAY_SKY_TOP := Color(0.24, 0.45, 0.72)
 const DAY_SKY_HORIZON := Color(0.65, 0.77, 0.87)
 const NIGHT_SKY_TOP := Color(0.012, 0.02, 0.05)
@@ -17,8 +26,15 @@ var _daylight := 1.0
 var _last_sky_daylight := -1.0
 var _last_day_state := -1
 var _audio_enabled := true
+var _elapsed := 0.0
+var _spawn_timer := 0.0
+var _kills := 0
+var _score := 0
+var _game_over := false
+var _rng := RandomNumberGenerator.new()
 var _ambient_audio: AudioStreamPlayer
 var _world_audio: AudioStreamPlayer
+var _enemies_root: Node3D
 
 @onready var _sun: DirectionalLight3D = $Sun
 @onready var _moon: DirectionalLight3D = $Moon
@@ -30,11 +46,19 @@ var _world_audio: AudioStreamPlayer
 
 
 func _ready() -> void:
+	_ensure_gameplay_input()
+	_rng.randomize()
 	_setup_audio()
+	_enemies_root = Node3D.new()
+	_enemies_root.name = "Enemies"
+	add_child(_enemies_root)
 	_terrain.set_player(_player)
+	if _player.has_signal("died"):
+		_player.died.connect(_on_player_died)
 	var spawn := _find_spawn()
 	_terrain.build_initial(spawn)
 	_player.global_position = spawn + Vector3(0.0, 2.0, 0.0)
+	_spawn_initial_enemies()
 
 
 func _exit_tree() -> void:
@@ -51,12 +75,39 @@ func _process(delta: float) -> void:
 	_update_sun()
 	_update_atmosphere()
 	_update_world_audio(delta)
+	_update_gameplay(delta)
 
 	var p := _player.global_position
 	_water.global_position = Vector3(p.x, WATER_LEVEL, p.z)
 	if p.y < WATER_LEVEL - 80.0:
 		_player.global_position = Vector3(p.x, _terrain.get_height(p.x, p.z) + 3.0, p.z)
 		_player.velocity = Vector3.ZERO
+
+
+func get_elapsed_time() -> float:
+	return _elapsed
+
+
+func get_score() -> int:
+	return _score
+
+
+func get_kills() -> int:
+	return _kills
+
+
+func get_alive_enemy_count() -> int:
+	if _enemies_root == null:
+		return 0
+	var count := 0
+	for child in _enemies_root.get_children():
+		if child.has_method("is_alive") and child.is_alive():
+			count += 1
+	return count
+
+
+func is_game_over() -> bool:
+	return _game_over
 
 
 func _setup_audio() -> void:
@@ -75,6 +126,93 @@ func _setup_audio() -> void:
 	_world_audio.name = "WorldAudio"
 	_world_audio.volume_db = -13.0
 	add_child(_world_audio)
+
+
+func _update_gameplay(delta: float) -> void:
+	if Input.is_action_just_pressed("restart"):
+		get_tree().reload_current_scene()
+		return
+
+	if _game_over:
+		return
+
+	_elapsed += delta
+	_spawn_timer -= delta
+	var target_enemies := mini(MAX_ENEMIES, BASE_MAX_ENEMIES + int(_elapsed / 24.0) + int(_kills / 8.0))
+	if get_alive_enemy_count() >= target_enemies or _spawn_timer > 0.0:
+		return
+
+	_spawn_enemy(_choose_enemy_kind())
+	var interval := maxf(0.75, 3.0 - _elapsed * 0.018)
+	_spawn_timer = interval
+
+
+func _spawn_initial_enemies() -> void:
+	for i in INITIAL_ENEMY_COUNT:
+		_spawn_enemy(i % 3)
+	_spawn_timer = 2.5
+
+
+func _spawn_enemy(enemy_kind: int) -> void:
+	if _enemies_root == null:
+		return
+
+	var enemy: Node = EnemyScene.instantiate()
+	var level := int(_elapsed / 45.0) + int(_kills / 10.0)
+	enemy.call("configure", enemy_kind, _player, _terrain, level)
+	enemy.connect("defeated", Callable(self, "_on_enemy_defeated"))
+	_enemies_root.add_child(enemy)
+
+	var spawn := _find_enemy_spawn()
+	var y_offset := 1.4 if enemy_kind == ENEMY_WISP else 0.15
+	enemy.global_position = spawn + Vector3(0.0, y_offset, 0.0)
+
+
+func _choose_enemy_kind() -> int:
+	var roll := _rng.randf()
+	if _elapsed < 30.0:
+		return ENEMY_SLIME if roll < 0.7 else ENEMY_GOBLIN
+	if _elapsed < 90.0:
+		if roll < 0.45:
+			return ENEMY_SLIME
+		return ENEMY_GOBLIN if roll < 0.78 else ENEMY_WISP
+	if roll < 0.34:
+		return ENEMY_SLIME
+	return ENEMY_GOBLIN if roll < 0.68 else ENEMY_WISP
+
+
+func _find_enemy_spawn() -> Vector3:
+	var center := _player.global_position
+	for attempt in 48:
+		var angle := _rng.randf() * TAU
+		var distance := _rng.randf_range(SPAWN_RADIUS_MIN, SPAWN_RADIUS_MAX)
+		var x := center.x + cos(angle) * distance
+		var z := center.z + sin(angle) * distance
+		var h := _terrain.get_height(x, z)
+		if h > WATER_LEVEL + 0.8 and h < 46.0:
+			return Vector3(x, h, z)
+
+	var fallback_x := center.x + _rng.randf_range(18.0, 26.0)
+	var fallback_z := center.z + _rng.randf_range(18.0, 26.0)
+	return Vector3(fallback_x, _terrain.get_height(fallback_x, fallback_z), fallback_z)
+
+
+func _on_enemy_defeated(_enemy: Node, score_value: int) -> void:
+	_kills += 1
+	_score += score_value
+	_spawn_timer = minf(_spawn_timer, 0.6)
+
+
+func _on_player_died() -> void:
+	_game_over = true
+
+
+func _ensure_gameplay_input() -> void:
+	if not InputMap.has_action("restart"):
+		InputMap.add_action("restart")
+		var restart_key := InputEventKey.new()
+		restart_key.physical_keycode = KEY_R
+		InputMap.action_add_event("restart", restart_key)
 
 
 func _find_spawn() -> Vector3:
