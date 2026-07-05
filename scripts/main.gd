@@ -8,8 +8,8 @@ const WATER_LEVEL := 0.0
 const INITIAL_ENEMY_COUNT := 6
 const BASE_MAX_ENEMIES := 10
 const MAX_ENEMIES := 24
-const SPAWN_RADIUS_MIN := 20.0
-const SPAWN_RADIUS_MAX := 56.0
+const SPAWN_RADIUS_MIN := 14.0
+const SPAWN_RADIUS_MAX := 34.0
 const ENEMY_SLIME := 0
 const ENEMY_GOBLIN := 1
 const ENEMY_WISP := 2
@@ -166,6 +166,7 @@ func _spawn_enemy(enemy_kind: int) -> void:
 	var spawn := _find_enemy_spawn()
 	var y_offset := 1.4 if enemy_kind == ENEMY_WISP else 0.15
 	enemy.global_position = spawn + Vector3(0.0, y_offset, 0.0)
+	enemy.call("set_home", enemy.global_position)
 
 
 func _choose_enemy_kind() -> int:

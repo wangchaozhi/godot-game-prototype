@@ -6,6 +6,7 @@ signal defeated(enemy: Enemy, score_value: int)
 const SfxLibrary := preload("res://scripts/sfx.gd")
 
 enum Kind { SLIME, GOBLIN, WISP }
+enum AIState { IDLE, CHASE, ATTACK, RECOVER, RETURN_HOME }
 
 const WATER_LEVEL := 0.0
 
@@ -18,17 +19,29 @@ var health := 30.0
 var move_speed := 3.2
 var damage := 8.0
 var attack_range := 1.45
+var hit_range := 1.65
+var detection_range := 12.0
+var disengage_range := 24.0
+var leash_range := 34.0
+var stop_range := 1.0
+var attack_cone_cos := 0.25
 var attack_cooldown := 1.2
+var attack_windup_duration := 0.34
+var attack_recovery_duration := 0.28
 var flying := false
 
 var _gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
+var _ai_state := AIState.IDLE
 var _phase := randf() * TAU
 var _attack_timer := 0.0
 var _attack_windup := 0.0
+var _attack_recovery := 0.0
 var _did_attack_damage := false
 var _hit_flash := 0.0
 var _dead := false
 var _dead_timer := 0.0
+var _home_position := Vector3.ZERO
+var _home_set := false
 var _spawn_scale := 1.0
 var _audio_enabled := true
 var _materials: Array[StandardMaterial3D] = []
@@ -50,6 +63,11 @@ func configure(enemy_kind: int, player: Node3D, world_terrain: Terrain, level: i
 	_spawn_scale = 1.0 + float(level) * 0.04
 
 
+func set_home(position: Vector3) -> void:
+	_home_position = position
+	_home_set = true
+
+
 func _ready() -> void:
 	_audio_enabled = DisplayServer.get_name() != "headless"
 	_apply_kind_stats()
@@ -62,6 +80,7 @@ func _ready() -> void:
 
 
 func _physics_process(delta: float) -> void:
+	_ensure_home_position()
 	_phase += delta * (4.0 + move_speed * 0.6)
 	if _dead:
 		_update_death(delta)
@@ -80,15 +99,14 @@ func _physics_process(delta: float) -> void:
 	var direction := flat_to_target.normalized() if distance > 0.01 else Vector3.ZERO
 	var player_dead: bool = target.has_method("is_dead") and bool(target.call("is_dead"))
 
-	if not player_dead and distance <= attack_range and _attack_timer <= 0.0:
-		_begin_attack()
+	_update_ai_state(delta, direction, distance, player_dead)
 
-	if _attack_windup > 0.0:
-		_update_attack(delta, distance)
-	else:
-		_chase(delta, direction, distance, player_dead)
-
-	_face_direction(delta, direction)
+	var face_direction := direction
+	if _ai_state == AIState.IDLE and distance > detection_range:
+		face_direction = _flat_direction_to(_home_position) if _distance_from_home() > 1.0 else Vector3.ZERO
+	elif _ai_state == AIState.RETURN_HOME:
+		face_direction = _flat_direction_to(_home_position)
+	_face_direction(delta, face_direction)
 	_update_visual_animation(delta, direction, distance)
 	_update_health_bar_facing()
 
@@ -101,6 +119,7 @@ func take_damage(amount: float, source_position: Vector3 = Vector3.ZERO) -> bool
 	if _dead:
 		return false
 
+	_ai_state = AIState.CHASE
 	health = maxf(health - amount, 0.0)
 	_hit_flash = 0.16
 	if source_position != Vector3.ZERO:
@@ -126,8 +145,16 @@ func _apply_kind_stats() -> void:
 			max_health = 26.0 * _spawn_scale
 			move_speed = 3.0
 			damage = 7.0
-			attack_range = 1.35
+			detection_range = 18.0
+			disengage_range = 30.0
+			leash_range = 45.0
+			stop_range = 0.95
+			attack_range = 1.25
+			hit_range = 1.5
+			attack_cone_cos = 0.05
 			attack_cooldown = 1.05
+			attack_windup_duration = 0.42
+			attack_recovery_duration = 0.25
 			score_value = 10
 			flying = false
 			_set_sphere_collision(0.55)
@@ -136,8 +163,16 @@ func _apply_kind_stats() -> void:
 			max_health = 42.0 * _spawn_scale
 			move_speed = 4.2
 			damage = 12.0
-			attack_range = 1.75
+			detection_range = 22.0
+			disengage_range = 36.0
+			leash_range = 52.0
+			stop_range = 1.25
+			attack_range = 1.7
+			hit_range = 2.0
+			attack_cone_cos = 0.28
 			attack_cooldown = 1.35
+			attack_windup_duration = 0.32
+			attack_recovery_duration = 0.38
 			score_value = 20
 			flying = false
 			_set_capsule_collision(0.36, 1.45)
@@ -146,16 +181,74 @@ func _apply_kind_stats() -> void:
 			max_health = 22.0 * _spawn_scale
 			move_speed = 5.0
 			damage = 6.0
-			attack_range = 2.1
+			detection_range = 30.0
+			disengage_range = 44.0
+			leash_range = 60.0
+			stop_range = 2.65
+			attack_range = 3.35
+			hit_range = 3.8
+			attack_cone_cos = -0.05
 			attack_cooldown = 0.9
+			attack_windup_duration = 0.28
+			attack_recovery_duration = 0.24
 			score_value = 15
 			flying = true
 			_set_sphere_collision(0.42)
 	health = max_health
 
 
-func _chase(delta: float, direction: Vector3, distance: float, player_dead: bool) -> void:
-	var desired_speed := 0.0 if player_dead or distance < attack_range * 0.75 else move_speed
+func _update_ai_state(delta: float, direction: Vector3, distance: float, player_dead: bool) -> void:
+	if player_dead:
+		_ai_state = AIState.RETURN_HOME
+
+	match _ai_state:
+		AIState.IDLE:
+			if not player_dead and distance <= detection_range:
+				_ai_state = AIState.CHASE
+			else:
+				_idle(delta)
+		AIState.CHASE:
+			if _should_disengage(distance):
+				_ai_state = AIState.RETURN_HOME
+			elif _can_start_attack(distance):
+				_begin_attack()
+			else:
+				_chase(delta, direction, distance)
+		AIState.ATTACK:
+			_update_attack(delta)
+		AIState.RECOVER:
+			_update_recover(delta, distance)
+		AIState.RETURN_HOME:
+			if not player_dead and distance <= detection_range * 0.7 and _distance_from_home() <= leash_range:
+				_ai_state = AIState.CHASE
+			else:
+				_return_home(delta)
+
+
+func _idle(delta: float) -> void:
+	var home_distance := _distance_from_home()
+	if home_distance > 1.3:
+		var home_direction := _flat_direction_to(_home_position)
+		_move_on_ground(delta, home_direction, move_speed * 0.45)
+	else:
+		_move_on_ground(delta, Vector3.ZERO, 0.0)
+
+
+func _chase(delta: float, direction: Vector3, distance: float) -> void:
+	var desired_speed := 0.0 if distance < stop_range else move_speed
+	_move_on_ground(delta, direction, desired_speed)
+
+
+func _return_home(delta: float) -> void:
+	var distance := _distance_from_home()
+	if distance <= 0.8:
+		_ai_state = AIState.IDLE
+		_move_on_ground(delta, Vector3.ZERO, 0.0)
+		return
+	_move_on_ground(delta, _flat_direction_to(_home_position), move_speed * 0.65)
+
+
+func _move_on_ground(delta: float, direction: Vector3, desired_speed: float) -> void:
 	var accel := 7.0 if is_on_floor() or flying else 2.5
 	velocity.x = move_toward(velocity.x, direction.x * desired_speed, accel * move_speed * delta)
 	velocity.z = move_toward(velocity.z, direction.z * desired_speed, accel * move_speed * delta)
@@ -172,13 +265,14 @@ func _chase(delta: float, direction: Vector3, distance: float, player_dead: bool
 
 
 func _begin_attack() -> void:
+	_ai_state = AIState.ATTACK
 	_attack_timer = attack_cooldown
-	_attack_windup = 0.34
+	_attack_windup = attack_windup_duration
 	_did_attack_damage = false
 	_play_sound(_attack_stream, 0.9, 1.1)
 
 
-func _update_attack(delta: float, distance: float) -> void:
+func _update_attack(delta: float) -> void:
 	_attack_windup -= delta
 	velocity.x = move_toward(velocity.x, 0.0, move_speed * 8.0 * delta)
 	velocity.z = move_toward(velocity.z, 0.0, move_speed * 8.0 * delta)
@@ -186,10 +280,81 @@ func _update_attack(delta: float, distance: float) -> void:
 		velocity.y -= _gravity * delta
 	move_and_slide()
 
-	if not _did_attack_damage and _attack_windup <= 0.16:
+	var distance := _distance_to_target()
+	var direction := _flat_direction_to(target.global_position) if target != null else Vector3.ZERO
+	if direction.length_squared() > 0.001:
+		_face_direction(delta * 5.0, direction)
+
+	if not _did_attack_damage and _attack_windup <= attack_windup_duration * 0.45:
 		_did_attack_damage = true
-		if target != null and distance <= attack_range + 0.45 and target.has_method("take_damage"):
-			target.take_damage(damage, global_position)
+		if _attack_can_hit(distance, direction):
+			target.call("take_damage", damage, global_position)
+
+	if _attack_windup <= 0.0:
+		_attack_recovery = attack_recovery_duration
+		_ai_state = AIState.RECOVER
+
+
+func _update_recover(delta: float, distance: float) -> void:
+	_attack_recovery -= delta
+	_move_on_ground(delta, Vector3.ZERO, 0.0)
+	if _attack_recovery > 0.0:
+		return
+	if distance > disengage_range:
+		_ai_state = AIState.RETURN_HOME
+	else:
+		_ai_state = AIState.CHASE
+
+
+func _can_start_attack(distance: float) -> bool:
+	return _attack_timer <= 0.0 and distance <= attack_range
+
+
+func _attack_can_hit(distance: float, direction: Vector3) -> bool:
+	if target == null or not target.has_method("take_damage"):
+		return false
+	if distance > hit_range:
+		return false
+	if direction.length_squared() <= 0.001:
+		return true
+	var facing := -_visual.global_transform.basis.z
+	facing.y = 0.0
+	if facing.length_squared() <= 0.001:
+		return true
+	return facing.normalized().dot(direction.normalized()) >= attack_cone_cos
+
+
+func _should_disengage(distance: float) -> bool:
+	return distance > disengage_range or _distance_from_home() > leash_range
+
+
+func _ensure_home_position() -> void:
+	if _home_set:
+		return
+	_home_position = global_position
+	_home_set = true
+
+
+func _distance_from_home() -> float:
+	var offset := global_position - _home_position
+	offset.y = 0.0
+	return offset.length()
+
+
+func _distance_to_target() -> float:
+	if target == null:
+		return INF
+	var offset := target.global_position - global_position
+	offset.y = 0.0
+	return offset.length()
+
+
+func _flat_direction_to(position: Vector3) -> Vector3:
+	var offset := position - global_position
+	offset.y = 0.0
+	if offset.length_squared() <= 0.001:
+		return Vector3.ZERO
+	return offset.normalized()
 
 
 func _face_direction(delta: float, direction: Vector3) -> void:
