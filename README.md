@@ -1,6 +1,10 @@
 <div align="center">
   <img src="icon.svg" width="96" height="96" alt="godot-game-prototype Logo" />
   <h1>godot-game-prototype</h1>
+
+<p align="center">
+  <img src="docs/cover.png" alt="godot-game-prototype cover" width="800" />
+</p>
   <p><strong>Godot 4 3D 开放世界动作原型：程序化地形、角色骨骼动画与敌人 AI 实验</strong></p>
 
   <p>
