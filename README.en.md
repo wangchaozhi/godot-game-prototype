@@ -1,6 +1,10 @@
 <div align="center">
   <img src="icon.svg" width="96" height="96" alt="godot-game-prototype Logo" />
   <h1>godot-game-prototype</h1>
+
+<p align="center">
+  <img src="docs/cover.png" alt="godot-game-prototype cover" width="800" />
+</p>
   <p><strong>3D open-world action prototype in Godot 4 featuring procedural terrain, animated character controller, and enemy AI.</strong></p>
 
   <p>
