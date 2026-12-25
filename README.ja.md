@@ -1,6 +1,10 @@
 <div align="center">
   <img src="icon.svg" width="96" height="96" alt="godot-game-prototype Logo" />
   <h1>godot-game-prototype</h1>
+
+<p align="center">
+  <img src="docs/cover.png" alt="godot-game-prototype cover" width="800" />
+</p>
   <p><strong>プロシージャル地形・キャラクターアニメーション・敵 AI を検証する Godot 4 3D アクションプロトタイプ</strong></p>
 
   <p>
